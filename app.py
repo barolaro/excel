@@ -3,6 +3,9 @@ Masnet -> Excel
 App Streamlit que permite subir un correo de notificaciones Masnet
 ("Nuevas en Mis productos") en formato .eml y descargar un Excel
 (.xlsx) ordenado con licitaciones/cotizaciones y sus líneas de producto.
+
+Maneja correctamente cotizaciones/licitaciones con varios items y con
+bloque de "Inicio Preguntas / Pub. Respuestas / Fecha Fin Preguntas".
 """
 
 import io
@@ -21,8 +24,9 @@ MESES = {
     "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
     "julio": 7, "agosto": 8, "septiembre": 9, "octubre": 10, "noviembre": 11,
     "diciembre": 12,
+    "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
+    "jul": 7, "ago": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dic": 12,
 }
-
 FONT_NAME = "Arial"
 
 
@@ -41,11 +45,11 @@ def extraer_html(contenido_bytes: bytes) -> str:
 
 
 def parse_fecha(txt: str):
-    m = re.search(r"(\d{1,2}) (\w+), (\d{4}) (\d{1,2}):(\d{2}):(\d{2})", txt)
+    m = re.search(r"(\d{1,2}) (\w+)\.?,? (\d{4}) (\d{1,2}):(\d{2}):(\d{2})", txt)
     if not m:
         return None
     day, mes_txt, year, h, mi, s = m.groups()
-    mes = MESES.get(mes_txt.lower())
+    mes = MESES.get(mes_txt.lower().rstrip("."))
     if not mes:
         return None
     try:
@@ -65,6 +69,87 @@ def encontrar_tabla_principal(soup: BeautifulSoup):
     raise ValueError("No se encontró la tabla principal de licitaciones en el correo.")
 
 
+def clasificar_subfila(row):
+    """Identifica si una fila intermedia es el bloque de 'preguntas' o la
+    tabla de productos de la licitación/cotización."""
+    tds = row.find_all("td", recursive=False)
+    if len(tds) != 2:
+        return None, None
+    inner = tds[1].find("table")
+    if not inner:
+        return None, None
+    inner_rows = inner.find_all("tr", recursive=False)
+    if not inner_rows:
+        return None, None
+    first_cell = inner_rows[0].find_all("td", recursive=False)
+    if not first_cell:
+        return None, None
+    txt = first_cell[0].get_text(strip=True)
+    if "INICIO PREGUNTAS" in txt:
+        return "preguntas", inner
+    if txt.startswith("#"):
+        return "productos", inner
+    return None, None
+
+
+def extraer_preguntas(inner_table):
+    rows = inner_table.find_all("tr", recursive=False)
+    if len(rows) < 2:
+        return None, None, None
+    valores = [td.get_text(strip=True) for td in rows[1].find_all("td", recursive=False)]
+    while len(valores) < 3:
+        valores.append("")
+    return parse_fecha(valores[0]), parse_fecha(valores[1]), parse_fecha(valores[2])
+
+
+def extraer_items(inner_table):
+    """Extrae todos los pares (item, precio) de una tabla de productos,
+    sin importar cuántos items contenga."""
+    items = []
+    subrows = inner_table.find_all("tr", recursive=False)
+    j = 0
+    while j < len(subrows):
+        item_tds = subrows[j].find_all("td", recursive=False)
+        if len(item_tds) == 5:
+            num_item = item_tds[0].get_text(strip=True).replace("#", "").strip()
+            cat_parts = list(item_tds[1].stripped_strings)
+            categoria = cat_parts[0] if len(cat_parts) > 0 else ""
+            cod_categoria = cat_parts[1] if len(cat_parts) > 1 else ""
+            desc_producto = item_tds[2].get_text(" ", strip=True)
+            campo_extra = item_tds[3].get_text(" ", strip=True)
+            unidades_parts = list(item_tds[4].stripped_strings)
+            unidades = unidades_parts[-1] if unidades_parts else ""
+
+            codigo_interno, precio_unidad = "", ""
+            if j + 1 < len(subrows):
+                price_tds = subrows[j + 1].find_all("td", recursive=False)
+                if len(price_tds) == 1:
+                    price_inner = price_tds[0].find("table")
+                    if price_inner:
+                        texts = [td.get_text(strip=True) for td in price_inner.find_all("td")]
+                        if len(texts) >= 4:
+                            codigo_interno, precio_unidad = texts[1], texts[3]
+
+            precio_num = None
+            if precio_unidad:
+                pm = re.sub(r"[^\d,\.]", "", precio_unidad).replace(".", "").replace(",", ".")
+                try:
+                    precio_num = float(pm) if pm else None
+                except ValueError:
+                    precio_num = None
+
+            items.append({
+                "item": num_item, "categoria": categoria, "cod_categoria": cod_categoria,
+                "descripcion_producto": desc_producto, "campo_extra": campo_extra,
+                "unidades": unidades, "codigo_interno": codigo_interno,
+                "precio_unidad_num": precio_num,
+            })
+            j += 2
+        else:
+            j += 1
+    return items
+
+
 def parsear_correo(contenido_bytes: bytes):
     html = extraer_html(contenido_bytes)
     soup = BeautifulSoup(html, "lxml")
@@ -78,6 +163,7 @@ def parsear_correo(contenido_bytes: bytes):
             first_text = tds[0].get_text(strip=True)
             if first_text and not first_text.startswith("N°"):
                 main_idxs.append(i)
+    main_idx_set = set(main_idxs)
 
     records = []
     for i in main_idxs:
@@ -117,51 +203,19 @@ def parsear_correo(contenido_bytes: bytes):
 
         fecha_pub_txt = tds[4].get_text(strip=True)
 
-        subrow = rows[i + 1] if i + 1 < len(rows) else None
-        sub = subrow.find("table") if subrow else None
+        # --- recorrer todas las filas intermedias hasta la siguiente licitación ---
+        j = i + 1
+        inicio_preg = pub_resp = fin_preg = None
         productos = []
-        if sub:
-            subrows = sub.find_all("tr", recursive=False)
-            j = 0
-            while j < len(subrows):
-                item_tds = subrows[j].find_all("td", recursive=False)
-                if len(item_tds) == 5:
-                    num_item = item_tds[0].get_text(strip=True).replace("#", "").strip()
-                    cat_parts = list(item_tds[1].stripped_strings)
-                    categoria = cat_parts[0] if len(cat_parts) > 0 else ""
-                    cod_categoria = cat_parts[1] if len(cat_parts) > 1 else ""
-                    desc_producto = item_tds[2].get_text(" ", strip=True)
-                    campo_extra = item_tds[3].get_text(" ", strip=True)
-                    unidades_parts = list(item_tds[4].stripped_strings)
-                    unidades = unidades_parts[-1] if unidades_parts else ""
-
-                    codigo_interno, precio_unidad = "", ""
-                    if j + 1 < len(subrows):
-                        price_tds = subrows[j + 1].find_all("td", recursive=False)
-                        if len(price_tds) == 1:
-                            inner = price_tds[0].find("table")
-                            if inner:
-                                texts = [td.get_text(strip=True) for td in inner.find_all("td")]
-                                if len(texts) >= 4:
-                                    codigo_interno, precio_unidad = texts[1], texts[3]
-
-                    precio_num = None
-                    if precio_unidad:
-                        pm = re.sub(r"[^\d,\.]", "", precio_unidad).replace(".", "").replace(",", ".")
-                        try:
-                            precio_num = float(pm) if pm else None
-                        except ValueError:
-                            precio_num = None
-
-                    productos.append({
-                        "item": num_item, "categoria": categoria, "cod_categoria": cod_categoria,
-                        "descripcion_producto": desc_producto, "campo_extra": campo_extra,
-                        "unidades": unidades, "codigo_interno": codigo_interno,
-                        "precio_unidad_num": precio_num,
-                    })
-                    j += 2
-                else:
-                    j += 1
+        while j < len(rows) and j not in main_idx_set:
+            kind, data = clasificar_subfila(rows[j])
+            if kind == "preguntas":
+                inicio_preg, pub_resp, fin_preg = extraer_preguntas(data)
+            elif kind == "productos":
+                productos.extend(extraer_items(data))
+            else:
+                break
+            j += 1
 
         base = {
             "Codigo": codigo, "Tipo": tipo, "Organismo": organismo, "RUT": rut,
@@ -169,6 +223,9 @@ def parsear_correo(contenido_bytes: bytes):
             "Urgencia": urgencia,
             "Fecha Cierre DT": parse_fecha(fecha_cierre_txt),
             "Fecha Publicacion DT": parse_fecha(fecha_pub_txt),
+            "Inicio Preguntas DT": inicio_preg,
+            "Pub Respuestas DT": pub_resp,
+            "Fin Preguntas DT": fin_preg,
         }
 
         if productos:
@@ -210,6 +267,7 @@ def generar_excel(records, total_licitaciones, asunto, destinatario, fecha_corre
         "N° Licitación", "Tipo", "Organismo Demandante", "RUT",
         "Nombre Oferta", "Descripción Oferta",
         "Urgencia Cierre", "Fecha Cierre", "Fecha Publicación",
+        "Inicio Preguntas", "Pub. Respuestas", "Fin Preguntas",
         "Item #", "Categoría", "Cód. Categoría",
         "Descripción Producto", "Campo Adicional / Especificación",
         "Unidades", "Código Interno", "Precio Unidad ($)",
@@ -232,6 +290,7 @@ def generar_excel(records, total_licitaciones, asunto, destinatario, fecha_corre
 
     today_fill = PatternFill("solid", fgColor="F8CBAD")
     urgent_fill = PatternFill("solid", fgColor="FFF2CC")
+    date_cols = {8, 9, 10, 11, 12}
 
     row_i = 2
     for r in records:
@@ -245,6 +304,7 @@ def generar_excel(records, total_licitaciones, asunto, destinatario, fecha_corre
             r["Codigo"], r["Tipo"], r["Organismo"], r["RUT"],
             r["Nombre Oferta"], r["Descripcion"],
             r["Urgencia"], r["Fecha Cierre DT"], r["Fecha Publicacion DT"],
+            r["Inicio Preguntas DT"], r["Pub Respuestas DT"], r["Fin Preguntas DT"],
             item_val, r["Categoria"], r["Cod Categoria"],
             r["Descripcion Producto"], r["Campo Extra"],
             unidades_val, r["Codigo Interno"], r["Precio Unidad Num"],
@@ -253,10 +313,10 @@ def generar_excel(records, total_licitaciones, asunto, destinatario, fecha_corre
             c = ws.cell(row=row_i, column=col, value=v)
             c.font = Font(name=FONT_NAME, size=10)
             c.border = border
-            c.alignment = Alignment(vertical="top", wrap_text=(col in (5, 6, 13, 14)))
-            if col in (8, 9) and v is not None:
+            c.alignment = Alignment(vertical="top", wrap_text=(col in (5, 6, 16, 17)))
+            if col in date_cols and v is not None:
                 c.number_format = "dd/mm/yyyy hh:mm"
-            if col == 17 and v is not None:
+            if col == 20 and v is not None:
                 c.number_format = '"$"#,##0'
         fill = today_fill if r["Urgencia"] == "Cierra hoy" else (urgent_fill if r["Urgencia"] == "Cierra mañana" else None)
         if fill:
@@ -264,7 +324,7 @@ def generar_excel(records, total_licitaciones, asunto, destinatario, fecha_corre
                 ws.cell(row=row_i, column=col).fill = fill
         row_i += 1
 
-    widths = [18, 12, 26, 14, 28, 34, 14, 18, 18, 8, 22, 12, 40, 26, 10, 14, 14]
+    widths = [18, 12, 26, 14, 28, 34, 14, 18, 18, 16, 16, 16, 8, 22, 12, 40, 26, 10, 14, 14]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -302,7 +362,8 @@ st.title("📊 Masnet → Excel")
 st.write(
     "Sube el correo de notificaciones **Masnet** (\"Nuevas en Mis productos\") "
     "en formato **.eml** y descarga un Excel ordenado con todas las "
-    "licitaciones/cotizaciones y sus líneas de producto."
+    "licitaciones/cotizaciones y sus líneas de producto (incluye "
+    "cotizaciones con varios items y bloque de preguntas/respuestas)."
 )
 
 archivo = st.file_uploader("Selecciona el archivo .eml", type=["eml"])
